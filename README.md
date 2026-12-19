@@ -442,6 +442,7 @@ Go to **Settings → Beta features → MCP Servers → Add Server** and enter:
 | `portfolio_summary` | High-level portfolio summary |
 | `get_candle_data` | Historical OHLC data |
 | `get_stock_history` | OHLCV history by symbol |
+| `get_holdings_performance` | Price change of every holding over a period |
 | `calculate_pnl` | P&L for one symbol |
 | `get_market_depth` | Best 5 bids/asks |
 | `predict_price_direction` | Technical-signal outlook (not advice) |

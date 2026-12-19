@@ -622,12 +622,12 @@ def test_every_tool_is_annotated_read_only():
     with mcp_harness() as h:
         _c, tok = _connect(h.http)
         tools = _payload(_rpc(h.http, "tools/list", {}, tok["access_token"]))["result"]["tools"]
-        assert len(tools) == 15
+        assert len(tools) == 16
         for t in tools:
             ann = t.get("annotations") or {}
             assert t.get("title") and ann.get("title") == t["title"], t["name"]
             assert ann.get("readOnlyHint") is True and ann.get("destructiveHint") is False, t["name"]
-    print("ok  all 15 tools carry a title and readOnlyHint=true, destructiveHint=false")
+    print("ok  all 16 tools carry a title and readOnlyHint=true, destructiveHint=false")
 
 
 @contextlib.contextmanager

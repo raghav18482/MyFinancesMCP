@@ -9,10 +9,26 @@ helpers here, and none should be added. See ``services.readonly_broker``.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Angel allows 3 historical-candle requests per second.
+_CANDLE_DELAY_SEC = 0.35
+_RATE_LIMIT_RETRY_DELAY_SEC = 1.5
+_RATE_LIMIT_TOKENS = (
+    "exceeding access rate",
+    "access denied",
+    "rate limit",
+    "too many requests",
+)
+
+
+def is_rate_limit_error(err: Any) -> bool:
+    s = str(err).lower()
+    return any(tok in s for tok in _RATE_LIMIT_TOKENS)
 
 
 def portfolio_summary_as_dict(client: Any) -> dict[str, Any]:
@@ -130,6 +146,102 @@ def fetch_stock_history_candles(
         "candles": candles,
         "summary": summary,
     }
+
+
+def holdings_records(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rows from a ``get_holdings`` response, keeping symboltoken + exchange so callers skip search_scrip."""
+    if not raw.get("status") or not raw.get("data"):
+        return []
+    out: list[dict[str, Any]] = []
+    for h in raw["data"]:
+        qty = int(h.get("quantity", 0) or 0)
+        if qty <= 0:
+            continue
+        token = str(h.get("symboltoken") or "").strip()
+        if not token:
+            continue
+        out.append(
+            {
+                "symbol": h.get("tradingsymbol") or "N/A",
+                "exchange": (h.get("exchange") or "NSE").strip() or "NSE",
+                "token": token,
+                "qty": qty,
+                "ltp_holding": float(h.get("ltp") or 0),
+            }
+        )
+    return out
+
+
+def fetch_candles_by_token(
+    client: Any,
+    exchange: str,
+    token: str,
+    days: int,
+    interval: str = "ONE_DAY",
+) -> list[list[Any]]:
+    """Single Angel API call (no search_scrip). Returns the candle list or raises."""
+    todate = datetime.now()
+    fromdate = todate - timedelta(days=days)
+    params = {
+        "exchange": exchange,
+        "symboltoken": token,
+        "interval": interval,
+        "fromdate": fromdate.strftime("%Y-%m-%d %H:%M"),
+        "todate": todate.strftime("%Y-%m-%d %H:%M"),
+    }
+    result = client.get_candle_data(params)
+    if not result.get("status") or not result.get("data"):
+        raise RuntimeError(result.get("message") or "candle fetch failed")
+    return result["data"]
+
+
+def _daily_candles_with_retry(client: Any, rec: dict[str, Any], days: int) -> list[list[Any]]:
+    try:
+        return fetch_candles_by_token(client, rec["exchange"], rec["token"], days)
+    except Exception as e:
+        if not is_rate_limit_error(e):
+            raise
+    time.sleep(_RATE_LIMIT_RETRY_DELAY_SEC)
+    return fetch_candles_by_token(client, rec["exchange"], rec["token"], days)
+
+
+def fetch_holdings_performance(client: Any, days: int = 30) -> dict[str, Any]:
+    """Price change of every holding over the last ``days`` days, worst first.
+
+    Blocks for about half a second per holding; call it from a worker thread.
+    """
+    # shortcut: one request at a time, add a candle cache if large portfolios hit client timeouts
+    days = max(1, min(days, 365))
+    raw = client.get_holdings()
+    if not raw.get("status"):
+        return {"ok": False, "error": raw.get("message") or "Could not fetch holdings"}
+
+    rows: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for i, rec in enumerate(holdings_records(raw)):
+        if i:
+            time.sleep(_CANDLE_DELAY_SEC)
+        try:
+            candles = _daily_candles_with_retry(client, rec, days)
+            start, last = float(candles[0][4]), float(candles[-1][4])
+            if len(candles) < 2 or start <= 0:
+                raise RuntimeError("not enough price history in this period")
+        except Exception as e:
+            logger.warning("holdings performance failed for %s: %s", rec["symbol"], e)
+            failed.append({"symbol": rec["symbol"], "error": str(e)})
+            continue
+        rows.append(
+            {
+                "symbol": rec["symbol"],
+                "quantity": rec["qty"],
+                "from_date": str(candles[0][0])[:10],
+                "start_close": start,
+                "last_close": last,
+                "change_percent": (last - start) / start * 100,
+            }
+        )
+    rows.sort(key=lambda r: r["change_percent"])
+    return {"ok": True, "days": days, "rows": rows, "failed": failed}
 
 
 def calculate_symbol_pnl(client: Any, symbol: str) -> dict[str, Any]:

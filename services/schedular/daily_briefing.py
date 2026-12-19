@@ -27,12 +27,13 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from openai import APIError, AuthenticationError
 
 from services.ai_service import DEFAULT_OPENROUTER_MODEL, _make_client
+from services.broker_service import fetch_candles_by_token, holdings_records, is_rate_limit_error
 from services.prediction_service import predict_direction
 from session_manager import sessions
 
@@ -44,12 +45,6 @@ _HISTORY_DAYS = 70
 _INTER_SYMBOL_DELAY_SEC = 0.3
 _RATE_LIMIT_RETRY_DELAY_SEC = 1.5
 _MIN_CANDLES_REQUIRED = 5
-_RATE_LIMIT_TOKENS = (
-    "exceeding access rate",
-    "access denied",
-    "rate limit",
-    "too many requests",
-)
 
 
 SYSTEM_PROMPT = """You are a WhatsApp portfolio briefer for an Indian retail
@@ -90,64 +85,11 @@ Output rules:
 """
 
 
-def _is_rate_limit_error(err: Any) -> bool:
-    s = str(err).lower()
-    return any(tok in s for tok in _RATE_LIMIT_TOKENS)
-
-
 def _pct_change(closes: list[float], n: int) -> float | None:
     """Percent change from n bars ago to the latest close. None if insufficient data."""
     if len(closes) < n + 1 or closes[-n] in (0, 0.0):
         return None
     return round((closes[-1] - closes[-n]) / closes[-n] * 100, 2)
-
-
-def _holdings_records(client: Any) -> list[dict[str, Any]]:
-    """Read holdings directly so we keep symboltoken + exchange and skip search_scrip."""
-    raw = client.get_holdings()
-    if not raw.get("status") or not raw.get("data"):
-        return []
-    out: list[dict[str, Any]] = []
-    for h in raw["data"]:
-        qty = int(h.get("quantity", 0) or 0)
-        if qty <= 0:
-            continue
-        token = str(h.get("symboltoken") or "").strip()
-        if not token:
-            continue
-        out.append(
-            {
-                "symbol": h.get("tradingsymbol") or "N/A",
-                "exchange": (h.get("exchange") or "NSE").strip() or "NSE",
-                "token": token,
-                "qty": qty,
-                "ltp_holding": float(h.get("ltp") or 0),
-            }
-        )
-    return out
-
-
-def _fetch_candles_by_token(
-    client: Any,
-    exchange: str,
-    token: str,
-    days: int = _HISTORY_DAYS,
-    interval: str = "ONE_DAY",
-) -> list[list[Any]]:
-    """Single Angel API call (no search_scrip). Returns the candle list or raises."""
-    todate = datetime.now()
-    fromdate = todate - timedelta(days=days)
-    params = {
-        "exchange": exchange,
-        "symboltoken": token,
-        "interval": interval,
-        "fromdate": fromdate.strftime("%Y-%m-%d %H:%M"),
-        "todate": todate.strftime("%Y-%m-%d %H:%M"),
-    }
-    result = client.get_candle_data(params)
-    if not result.get("status") or not result.get("data"):
-        raise RuntimeError(result.get("message") or "candle fetch failed")
-    return result["data"]
 
 
 def _collect_stock_snapshot(
@@ -158,8 +100,8 @@ def _collect_stock_snapshot(
     ``interval`` is threaded through to the predictor rather than assumed,
     because a model trained on a different bar size must refuse the request.
     """
-    candles = _fetch_candles_by_token(client, rec["exchange"], rec["token"],
-                                      interval=interval)
+    candles = fetch_candles_by_token(client, rec["exchange"], rec["token"],
+                                     _HISTORY_DAYS, interval)
     if len(candles) < _MIN_CANDLES_REQUIRED:
         raise RuntimeError(f"only {len(candles)} candles, need at least {_MIN_CANDLES_REQUIRED}")
 
@@ -174,7 +116,7 @@ def _collect_stock_snapshot(
 
     ml_block: dict[str, Any] = {}
     try:
-        # _fetch_candles_by_token defaults to ONE_DAY; pass it through so a
+        # fetch_candles_by_token defaults to ONE_DAY; pass it through so a
         # model trained on other bars refuses rather than guessing.
         ml = predict_direction(candles, rec["symbol"], interval=interval)
         if "error" in ml:
@@ -213,7 +155,7 @@ async def _snapshot_with_retry(
     try:
         return await asyncio.to_thread(_collect_stock_snapshot, client, rec)
     except Exception as e:
-        if not _is_rate_limit_error(e):
+        if not is_rate_limit_error(e):
             raise
         counters["rate_limited"] = counters.get("rate_limited", 0) + 1
         logger.warning(
@@ -241,7 +183,7 @@ async def generate_daily_briefing(
             "Call sessions.create_session(...) first."
         )
 
-    records = _holdings_records(client)
+    records = holdings_records(client.get_holdings())
     if not records:
         logger.info("briefing: no holdings for session %s", session_id[:8])
         return "Daily portfolio brief — no holdings found. Not financial advice."
@@ -258,7 +200,7 @@ async def generate_daily_briefing(
             snap = await _snapshot_with_retry(client, rec, counters)
             snapshots.append(snap)
         except Exception as e:
-            if _is_rate_limit_error(e):
+            if is_rate_limit_error(e):
                 counters["rate_limited"] = counters.get("rate_limited", 0) + 1
             logger.warning("snapshot failed for %s: %s", sym, e)
             skipped.append({"symbol": sym, "error": str(e)})

@@ -51,6 +51,7 @@ from db.models import BrokerageStatus
 from services import mcp_tokens, oauth_provider
 from services.broker_service import (
     calculate_symbol_pnl,
+    fetch_holdings_performance,
     fetch_market_depth,
     fetch_stock_history_candles,
     portfolio_summary_as_dict,
@@ -79,6 +80,7 @@ ALLOWED_MCP_TOOLS: frozenset[str] = frozenset({
     "portfolio_summary",
     "get_candle_data",
     "get_stock_history",
+    "get_holdings_performance",
     "calculate_pnl",
     "get_market_depth",
     "predict_price_direction",
@@ -492,6 +494,28 @@ def _format_stock_history_from_candles(d: dict) -> str:
     return "\n".join(lines)
 
 
+def _format_holdings_performance(d: dict) -> str:
+    if not d["ok"]:
+        return f"API Error: {d['error']}"
+    if not d["rows"] and not d["failed"]:
+        return "No holdings found in your portfolio."
+    lines = [
+        f"=== Holdings price change — last {d['days']} days, worst first ===",
+        "",
+        f"{'Symbol':<20} {'Qty':>6} {'From':<10} {'Start':>10} {'Last':>10} {'Change %':>9}",
+        "-" * 70,
+    ]
+    for r in d["rows"]:
+        lines.append(
+            f"{r['symbol']:<20} {r['quantity']:>6} {r['from_date']:<10} "
+            f"{r['start_close']:>10.2f} {r['last_close']:>10.2f} {r['change_percent']:>+8.2f}%"
+        )
+    if d["failed"]:
+        lines += ["", "No result for:"]
+        lines += [f"  {f['symbol']}: {f['error']}" for f in d["failed"]]
+    return "\n".join(lines)
+
+
 def _format_market_depth_from_dict(d: dict) -> str:
     if not d.get("ok"):
         return d.get("error", "Unknown error")
@@ -716,6 +740,23 @@ def get_stock_history(symbol: str, days: int = 30, interval: str = "ONE_DAY", ct
     return _format_stock_history_from_candles(raw)
 
 
+@_read_tool('Get holdings performance')
+async def get_holdings_performance(days: int = 30, ctx: Context = None) -> str:
+    """Get the price change of every stock you hold over a recent period, in one call.
+
+    Use this to compare holdings (e.g. "which of my holdings fell this month?") instead of
+    calling get_stock_history per stock. Returns one row per holding, worst performer first.
+    This is the change in market price over the period, not your P&L.
+
+    Args:
+        days: Number of past calendar days to cover (default 30, max 365)
+    """
+    client = _require_client(ctx)
+    # In a thread: it waits between broker requests, which would stall the event loop.
+    d = await anyio.to_thread.run_sync(fetch_holdings_performance, client, days)
+    return _format_holdings_performance(d)
+
+
 @_read_tool('Calculate P&L for a stock')
 def calculate_pnl(symbol: str, ctx: Context = None) -> str:
     """Calculate detailed P&L for a specific stock from your holdings and today's positions.
@@ -771,7 +812,7 @@ def predict_price_direction(
     Args:
         tradingsymbol: Stock symbol, e.g. "RELIANCE-EQ" or "SBIN-EQ"
         exchange: Exchange - NSE or BSE
-        days: Number of days of historical data to analyze (default 90)
+        days: Number of days of historical data to analyze (default 365)
     """
     from datetime import datetime, timedelta
     from services.prediction_service import predict_direction as _predict
